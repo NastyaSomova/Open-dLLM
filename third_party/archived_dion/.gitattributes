@@ -1,1 +1,3 @@
-dion/*.py -whitespace
+dion/muon.py -whitespace
+dion/newton_schulz_funcs.py -whitespace
+dion/normuon.py -whitespace
