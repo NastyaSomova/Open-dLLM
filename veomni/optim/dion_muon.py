@@ -166,7 +166,87 @@ def build_dion_muon_optimizer(
     if distributed_mesh is None and dist.is_available() and dist.is_initialized():
         distributed_mesh = dist.group.WORLD
 
-    Muon = _load_archived_muon(use_triton=use_triton)
+    BaseMuon = _load_archived_muon(use_triton=use_triton)
+    muon_module = __import__(BaseMuon.__module__, fromlist=["*"])
+
+    # Use per-tensor AdamW fallback for mixed-precision parameters.
+    def _adamw_compat_async(
+        X,
+        G,
+        M,
+        V,
+        lr,
+        beta1,
+        beta2,
+        weight_decay,
+        step,
+        epsilon,
+    ):
+        bias_correction1 = 1.0 - beta1 ** step
+        bias_correction2_sqrt = (1.0 - beta2 ** step) ** 0.5
+
+        for param, grad, momentum, variance in zip(X, G, M, V):
+            grad_m = grad.to(dtype=momentum.dtype)
+            grad_v = grad.to(dtype=variance.dtype)
+
+            momentum.lerp_(grad_m, 1.0 - beta1)
+            variance.lerp_(grad_v.square(), 1.0 - beta2)
+
+            denom = (
+                variance.sqrt()
+                .div_(bias_correction2_sqrt)
+                .add_(epsilon)
+            )
+
+            param.mul_(1.0 - lr * weight_decay)
+            param.addcdiv_(
+                momentum,
+                denom,
+                value=-lr / bias_correction1,
+            )
+
+        yield
+
+    class Muon(BaseMuon):
+        def _create_adamw_tasks(
+            self,
+            param_groups,
+            algo_name="adamw",
+        ):
+            for group in param_groups:
+                assert group["algorithm"] == algo_name
+
+                params = [
+                    p for p in group["params"]
+                    if p.grad is not None
+                ]
+                if not params:
+                    continue
+
+                gradients = [p.grad for p in params]
+                states = [
+                    self._get_or_initialize_state(p, algo_name)
+                    for p in params
+                ]
+
+                momentums = [s["momentum"] for s in states]
+                variances = [s["variance"] for s in states]
+
+                yield muon_module.AsyncTask(
+                    _adamw_compat_async(
+                        X=muon_module.to_local(params),
+                        G=muon_module.to_local(gradients),
+                        M=muon_module.to_local(momentums),
+                        V=muon_module.to_local(variances),
+                        lr=float(group["lr"]),
+                        beta1=float(group["beta1"]),
+                        beta2=float(group["beta2"]),
+                        weight_decay=float(group["weight_decay"]),
+                        step=int(group["step"]),
+                        epsilon=float(group["epsilon"]),
+                    )
+                )
+
     optimizer = Muon(
         grouping.param_groups,
         distributed_mesh=distributed_mesh,
