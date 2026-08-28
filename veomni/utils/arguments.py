@@ -210,9 +210,45 @@ class TrainingArguments:
         default=0,
         metadata={"help": "L2 regularization strength."},
     )
-    optimizer: Literal["adamw", "anyprecision_adamw", "apollo", "galore", "scale"] = field(
+    optimizer: Literal["adamw", "anyprecision_adamw", "apollo", "galore", "scale", "dion_muon"] = field(
         default="adamw",
         metadata={"help": "Optimizer. Default to adamw."},
+    )
+    dion_muon_momentum: float = field(
+        default=0.95,
+        metadata={"help": "Momentum passed as `mu` to archived Dion Muon."},
+    )
+    dion_muon_beta1: float = field(
+        default=0.9,
+        metadata={"help": "AdamW fallback beta1 inside archived Dion Muon."},
+    )
+    dion_muon_beta2: float = field(
+        default=0.99,
+        metadata={"help": "AdamW fallback beta2 inside archived Dion Muon."},
+    )
+    dion_muon_eps: float = field(
+        default=1e-8,
+        metadata={"help": "Epsilon for archived Dion Muon and its AdamW fallback."},
+    )
+    dion_muon_nesterov: bool = field(
+        default=True,
+        metadata={"help": "Use the archived recipe's Nesterov Muon momentum semantics."},
+    )
+    dion_muon_adjust_lr: Literal["spectral_norm", "rms_norm"] = field(
+        default="rms_norm",
+        metadata={"help": "Archived Dion Muon matrix learning-rate adjustment."},
+    )
+    dion_muon_adamw_lr_scale: float = field(
+        default=1.0,
+        metadata={"help": "AdamW fallback LR multiplier inside archived Dion Muon."},
+    )
+    dion_muon_backend: Literal["jordan"] = field(
+        default="jordan",
+        metadata={"help": "Canonical archived Dion orthogonalization backend."},
+    )
+    dion_muon_use_triton: bool = field(
+        default=False,
+        metadata={"help": "Enable archived Triton backend. GPU_PENDING and rejected by the current adapter."},
     )
     max_grad_norm: float = field(
         default=1.0,

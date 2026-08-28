@@ -484,6 +484,12 @@ def build_optimizer(
     fused: bool = False,
     optimizer_type: str = "adamw",
     param_groups: Optional[Sequence[Dict[str, Any]]] = None,
+    dion_muon_momentum: float = 0.95,
+    dion_muon_nesterov: bool = True,
+    dion_muon_adjust_lr: str = "rms_norm",
+    dion_muon_adamw_lr_scale: float = 1.0,
+    dion_muon_backend: str = "jordan",
+    dion_muon_use_triton: bool = False,
 ) -> "torch.optim.Optimizer":
     if param_groups is None:
         param_groups = filter(lambda p: p.requires_grad, model.parameters())
@@ -541,7 +547,25 @@ def build_optimizer(
             adamw_betas=betas,
             adamw_eps=eps,
         )
+    elif optimizer_type == "dion_muon":
+        from .dion_muon import build_dion_muon_optimizer
+
+        optim = build_dion_muon_optimizer(
+            model=model,
+            lr=lr,
+            momentum=dion_muon_momentum,
+            betas=betas,
+            eps=eps,
+            weight_decay=weight_decay,
+            nesterov=dion_muon_nesterov,
+            adjust_lr=dion_muon_adjust_lr,
+            adamw_lr_scale=dion_muon_adamw_lr_scale,
+            backend=dion_muon_backend,
+            use_triton=dion_muon_use_triton,
+        )
     else:
-        raise ValueError("Only adamw, anyprecision_adamw, apollo, galore, and scale are supported as optimizers.")
+        raise ValueError(
+            "Only adamw, anyprecision_adamw, apollo, galore, scale, and dion_muon are supported as optimizers."
+        )
 
     return optim

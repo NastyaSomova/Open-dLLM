@@ -279,6 +279,18 @@ def main():
         enable_forward_prefetch=args.train.enable_forward_prefetch,
     )
 
+    dion_muon_kwargs = {}
+    if args.train.optimizer == "dion_muon":
+        dion_muon_kwargs = {
+            "betas": (args.train.dion_muon_beta1, args.train.dion_muon_beta2),
+            "eps": args.train.dion_muon_eps,
+            "dion_muon_momentum": args.train.dion_muon_momentum,
+            "dion_muon_nesterov": args.train.dion_muon_nesterov,
+            "dion_muon_adjust_lr": args.train.dion_muon_adjust_lr,
+            "dion_muon_adamw_lr_scale": args.train.dion_muon_adamw_lr_scale,
+            "dion_muon_backend": args.train.dion_muon_backend,
+            "dion_muon_use_triton": args.train.dion_muon_use_triton,
+        }
 
     optimizer = build_optimizer(
         model,
@@ -286,6 +298,7 @@ def main():
         weight_decay=args.train.weight_decay,
         fused=True,
         optimizer_type=args.train.optimizer,
+        **dion_muon_kwargs,
     )
     if get_optimizer_pre_hook is not None:
         optimizer_pre_hook = get_optimizer_pre_hook(model, model_config, args.train.data_parallel_mode)
