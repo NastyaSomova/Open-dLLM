@@ -14,7 +14,7 @@
 
 
 import os
-from typing import Callable, Dict, List, Literal, Optional
+from typing import Callable, Dict, List, Literal, Optional, Tuple
 
 import torch
 from datasets import load_dataset
@@ -27,6 +27,30 @@ from ..utils.dist_utils import main_process_first
 
 
 logger = logging.get_logger(__name__)
+
+HF_DATASET_PATH_PREFIX = "hf://"
+
+
+def parse_hf_dataset_path(data_path: str) -> Optional[Tuple[str, str, Optional[str]]]:
+    """Parse ``hf://<repository>[@revision]::<config>`` as a Hub dataset."""
+    if not data_path.startswith(HF_DATASET_PATH_PREFIX):
+        return None
+
+    dataset_spec = data_path[len(HF_DATASET_PATH_PREFIX) :]
+    if "::" not in dataset_spec:
+        raise ValueError("Hugging Face dataset paths must use hf://<repository>::<config> syntax.")
+
+    repository_spec, config = dataset_spec.split("::", maxsplit=1)
+    if "@" in repository_spec:
+        repository, revision = repository_spec.rsplit("@", maxsplit=1)
+    else:
+        repository, revision = repository_spec, None
+    if not repository or not config:
+        raise ValueError("Hugging Face dataset repository and config must both be non-empty.")
+    if revision == "":
+        raise ValueError("Hugging Face dataset revision must be non-empty when '@' is used.")
+
+    return repository, config, revision
 
 
 class DummyDataset(Dataset):
@@ -157,6 +181,20 @@ def build_iterative_dataset(
         IterableDataset: iterative dataset
     """
 
+    parallel_state = get_parallel_state()
+    hf_dataset = parse_hf_dataset_path(data_path)
+    if hf_dataset is not None:
+        repository, config, revision = hf_dataset
+        load_kwargs = {"split": namespace, "streaming": True}
+        if revision is not None:
+            load_kwargs["revision"] = revision
+        dataset = load_dataset(repository, config, **load_kwargs)
+        # Preserve natural shard/row order. Hugging Face streaming state does not
+        # serialize shuffle-buffer contents, so shuffling would make checkpoint
+        # resume produce a different next sample.
+        dataset = split_dataset_by_node(dataset, parallel_state.dp_rank, parallel_state.dp_size)
+        return IterativeDataset(dataset, transform)
+
     data_files = []
     data_paths = data_path.split(",")
     for data_path in data_paths:
@@ -167,7 +205,6 @@ def build_iterative_dataset(
         else:
             raise FileNotFoundError(f"Dataset {data_path} not exists.")
 
-    parallel_state = get_parallel_state()
     file_extenstion = os.path.splitext(data_files[0])[-1][1:]
     if file_extenstion not in ["parquet", "jsonl", "json", "csv", "arrow"]:
         raise ValueError(f"{file_extenstion} files are not supported.")

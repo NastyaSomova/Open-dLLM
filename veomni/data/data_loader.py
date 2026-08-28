@@ -134,9 +134,13 @@ def build_dataloader(
             seed=seed,
         )
 
+    # Dynamic batching consumes one transformed document (a list of token
+    # chunks) at a time. UnpackDataCollator intentionally selects features[0],
+    # so a larger source batch would silently discard the remaining documents.
+    source_batch_size = 1 if use_rmpad else dataloader_batch_size
     dataloader = DistributedDataloader(
         dataset,
-        batch_size=dataloader_batch_size,
+        batch_size=source_batch_size,
         sampler=sampler,
         num_workers=num_workers,
         collate_fn=collate_fn,

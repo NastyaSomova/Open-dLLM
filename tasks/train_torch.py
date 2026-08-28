@@ -129,6 +129,15 @@ def freeze_layers_by_patterns(model, patterns_str, logger):
         logger.warning_rank0(f"No parameters matched patterns: {patterns}")
 
 
+def set_training_mode_preserving_teacher_eval(model):
+    """Enable student training while keeping a frozen REPR-ALIGN teacher in eval mode."""
+    model.train()
+    teacher_owner = model.module if hasattr(model, "module") else model
+    teacher_model = getattr(teacher_owner, "teacher_model", None)
+    if teacher_model is not None:
+        teacher_model.eval()
+
+
 
 
 @dataclass
@@ -209,7 +218,7 @@ def main():
     if args.data.dataloader_type == "native":
         if args.data.datasets_type == "iterable":
             logger.info_rank0("Start building iterative dataset")
-            train_dataset = build_iterative_dataset(args.data.train_path, transform=transform, seed=args.train.seed)
+            train_dataset = build_iterative_dataset(args.data.train_path, transform=transform, seed=args.train.data_seed)
             args.train.compute_train_steps(args.data.max_seq_len, args.data.train_size)
         elif args.data.datasets_type == "mapping":
             logger.info_rank0("Start building mapping dataset")
@@ -221,7 +230,7 @@ def main():
             micro_batch_size=args.train.micro_batch_size,
             global_batch_size=args.train.global_batch_size,
             dataloader_batch_size=args.train.dataloader_batch_size,
-            seed=args.train.seed,
+            seed=args.train.data_seed,
             max_seq_len=args.data.max_seq_len,
             train_steps=args.train.train_steps,
             rmpad=args.train.rmpad,
@@ -367,6 +376,8 @@ def main():
         train_dataloader.load_state_dict(state["extra_state"]["train_dataloader"])
         environ_meter.load_state_dict(state["extra_state"]["environ_meter"])
         torch.set_rng_state(state["extra_state"]["torch_rng_state"])
+        if "cuda_rng_state_all" in state["extra_state"]:
+            torch.cuda.set_rng_state_all(state["extra_state"]["cuda_rng_state_all"])
         if start_step == 0:  # resume at the end of epoch
             iter(train_dataloader)  # clear resume state and prefetch data
 
@@ -377,7 +388,7 @@ def main():
     model_fwd_context, model_bwd_context = build_activation_offloading_context(
         args.train.enable_activation_offload, args.train.enable_gradient_checkpointing, args.train.activation_gpu_limit
     )
-    model.train()
+    set_training_mode_preserving_teacher_eval(model)
     logger.info(
         f"rank{args.train.local_rank} Start training, train_steps: {args.train.train_steps}, epochs: {args.train.num_train_epochs}"
     )
@@ -464,11 +475,18 @@ def main():
             data_loader_tqdm.update()
 
             if args.train.global_rank == 0:
+                persistent_metrics = {
+                    **train_metrics,
+                    "global_step": global_step,
+                    "training/loss": total_loss,
+                    "training/grad_norm": grad_norm,
+                    "training/lr": lr,
+                }
+                with open(os.path.join(args.train.output_dir, "metrics.jsonl"), "a") as metrics_file:
+                    metrics_file.write(json.dumps(persistent_metrics) + "\n")
+
                 if args.train.use_wandb:
-                    train_metrics.update(
-                        {"training/loss": total_loss, "training/grad_norm": grad_norm, "training/lr": lr}
-                    )
-                    wandb.log(train_metrics, step=global_step)
+                    wandb.log(persistent_metrics, step=global_step)
 
                 if args.train.enable_profiling and global_step <= args.train.profile_end_step:
                     profiler.step()
@@ -505,6 +523,7 @@ def main():
                         "train_dataloader": train_dataloader.state_dict(),
                         "environ_meter": environ_meter.state_dict(),
                         "torch_rng_state": torch.get_rng_state(),
+                        "cuda_rng_state_all": torch.cuda.get_rng_state_all(),
                     },
                 }
                 Checkpointer.save(save_checkpoint_path, state)
@@ -587,6 +606,7 @@ def main():
                         "train_dataloader": train_dataloader.state_dict(),
                         "environ_meter": environ_meter.state_dict(),
                         "torch_rng_state": torch.get_rng_state(),
+                        "cuda_rng_state_all": torch.cuda.get_rng_state_all(),
                     },
                 }
                 helper.save_time_checkpoint(Checkpointer, time_checkpoint_dir, state)
@@ -608,6 +628,7 @@ def main():
                     "train_dataloader": train_dataloader.state_dict(),
                     "environ_meter": environ_meter.state_dict(),
                     "torch_rng_state": torch.get_rng_state(),
+                    "cuda_rng_state_all": torch.cuda.get_rng_state_all(),
                 },
             }
             Checkpointer.save(args.train.save_checkpoint_path, state, global_steps=global_step)
