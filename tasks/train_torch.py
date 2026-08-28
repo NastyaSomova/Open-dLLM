@@ -27,7 +27,14 @@ from veomni.data.data_transform import process_pretrain_example, process_sft_exa
 from veomni.distributed.offloading import build_activation_offloading_context
 from veomni.distributed.parallel_state import get_parallel_state, init_parallel_state
 from veomni.distributed.torch_parallelize import build_parallelize_model
-from veomni.models import build_foundation_model, build_tokenizer, save_model_assets, save_model_weights
+from veomni.models import (
+    build_foundation_model,
+    build_tokenizer,
+    ensure_mask_token,
+    ensure_model_vocab_matches_tokenizer,
+    save_model_assets,
+    save_model_weights,
+)
 from veomni.optim import build_lr_scheduler, build_optimizer
 from veomni.utils import helper
 from veomni.utils.arguments import DataArguments, ModelArguments, TrainingArguments, parse_args, save_args
@@ -179,8 +186,7 @@ def main():
 
     logger.info_rank0("Prepare data")
     tokenizer = build_tokenizer(args.model.tokenizer_path)
-    if tokenizer.mask_token is None:
-        tokenizer.add_special_tokens({"mask_token": "<M>"})
+    ensure_mask_token(tokenizer)
     print(f'tokenizer.mask_token_id: {tokenizer.mask_token_id}')
     if args.data.data_type == "plaintext":
         transform = partial(
@@ -245,6 +251,7 @@ def main():
         init_device=args.train.init_device,
         make_teacher=args.train.repr_align_wt > 0,
     )
+    ensure_model_vocab_matches_tokenizer(model, tokenizer)
     
     model_config = model.config
     # lm_head_module = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None

@@ -39,12 +39,15 @@ from ....utils.import_utils import is_liger_kernel_available
 from ...module_utils import GradientCheckpointingLayer
 
 
+_USE_LIGER_KERNEL = is_liger_kernel_available() and torch.cuda.is_available()
+
+
 if is_torch_flex_attn_available():
     from torch.nn.attention.flex_attention import BlockMask
     from transformers.integrations.flex_attention import make_flex_block_causal_mask
 
 
-if is_liger_kernel_available():
+if _USE_LIGER_KERNEL:
     from liger_kernel.transformers.rms_norm import LigerRMSNorm
     from liger_kernel.transformers.rope import liger_rotary_pos_emb
     from liger_kernel.transformers.swiglu import LigerSwiGLUMLP
@@ -564,7 +567,7 @@ class Qwen3Model(Qwen3PreTrainedModel):
             position_ids = cache_position.unsqueeze(0)
 
         causal_mask = self._update_causal_mask(
-            attention_mask, inputs_embeds, cache_position, past_key_values, output_attentions
+            attention_mask, inputs_embeds, cache_position, past_key_values, output_attentions, is_causal
         )
 
         hidden_states = inputs_embeds
@@ -622,7 +625,15 @@ class Qwen3Model(Qwen3PreTrainedModel):
         cache_position: torch.Tensor,
         past_key_values: Cache,
         output_attentions: bool = False,
+        is_causal: bool = True,
     ):
+        if not is_causal:
+            if self.config._attn_implementation == "flash_attention_2":
+                if attention_mask is not None and 0.0 in attention_mask:
+                    return attention_mask
+                return None
+            return self._prepare_4d_bidirectional_attention_mask(attention_mask, input_tensor)
+
         if self.config._attn_implementation == "flash_attention_2":
             if attention_mask is not None and past_key_values is not None:
                 is_padding_right = attention_mask[:, -1].sum().item() != input_tensor.size()[0]
@@ -700,6 +711,30 @@ class Qwen3Model(Qwen3PreTrainedModel):
             causal_mask = AttentionMaskConverter._unmask_unattended(causal_mask, min_dtype)
 
         return causal_mask
+
+    @staticmethod
+    def _prepare_4d_bidirectional_attention_mask(
+        attention_mask: Optional[torch.Tensor], input_tensor: torch.Tensor
+    ) -> Optional[torch.Tensor]:
+        """Create a padding-only additive mask without a causal triangle."""
+        if attention_mask is None:
+            return None
+        if not isinstance(attention_mask, torch.Tensor):
+            return attention_mask
+        if attention_mask.dim() == 4:
+            return attention_mask
+        if attention_mask.dim() != 2:
+            raise ValueError(
+                f"Bidirectional attention expects a 2-D or 4-D attention mask, got {attention_mask.dim()} dimensions."
+            )
+        if torch.all(attention_mask != 0):
+            return None
+
+        dtype = input_tensor.dtype
+        min_dtype = torch.finfo(dtype).min
+        padding_mask = attention_mask[:, None, None, :].to(device=input_tensor.device, dtype=dtype)
+        padding_mask = (1.0 - padding_mask) * min_dtype
+        return padding_mask.expand(-1, 1, input_tensor.shape[1], -1)
 
     @staticmethod
     def _prepare_4d_causal_attention_mask_with_cache_position(
@@ -967,7 +1002,7 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, MDMGenerationMixin):
 
         if labels is not None:
             labels = labels.view(-1)  # flatten label
-            if is_liger_kernel_available():
+            if _USE_LIGER_KERNEL and hidden_states.is_cuda:
                 from liger_kernel.transformers import LigerFusedLinearCrossEntropyLoss  # type: ignore
                 
                 if mask_ratio is not None:
@@ -998,7 +1033,36 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, MDMGenerationMixin):
                     loss = loss_fct(self.lm_head.weight, hidden_states, labels)
                     loss_components["ar"] = loss.detach()
             else:
-                raise ValueError("liger kernel is not available for training.")
+                logits_for_loss = self.lm_head(hidden_states).float()
+                if mask_ratio is not None:
+                    if not get_parallel_state().sp_enabled:
+                        # Shift so that tokens < n predict n
+                        logits_for_loss = logits_for_loss[..., :-1, :].contiguous()
+                    token_loss = nn.functional.cross_entropy(
+                        logits_for_loss.view(-1, self.config.vocab_size),
+                        labels,
+                        reduction="none",
+                        ignore_index=IGNORE_INDEX,
+                    )
+                    loss_mask = labels != IGNORE_INDEX
+                    denom = loss_mask.sum() + 1e-8
+                    mdm_loss = (token_loss * loss_mask).sum() / denom
+                    path_loss = (-token_loss).exp().detach() * token_loss
+                    path_loss = (path_loss * loss_mask).sum() / denom
+
+                    loss = mdm_loss + path_loss
+                    loss_components["mdm"] = mdm_loss.detach()
+                    loss_components["path"] = path_loss.detach()
+                else:
+                    if not get_parallel_state().sp_enabled:
+                        # Shift so that tokens < n predict n
+                        logits_for_loss = logits_for_loss[..., :-1, :].contiguous()
+                    loss = nn.functional.cross_entropy(
+                        logits_for_loss.view(-1, self.config.vocab_size),
+                        labels,
+                        ignore_index=IGNORE_INDEX,
+                    )
+                    loss_components["ar"] = loss.detach()
 
             if get_parallel_state().sp_enabled:
                 num_valid_tokens = (labels != IGNORE_INDEX).sum()
@@ -1034,7 +1098,7 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, MDMGenerationMixin):
         return result
 
 
-if is_liger_kernel_available():
+if _USE_LIGER_KERNEL:
     apply_rotary_pos_emb = liger_rotary_pos_emb
     Qwen3RMSNorm = LigerRMSNorm
     Qwen3MLP = LigerSwiGLUMLP

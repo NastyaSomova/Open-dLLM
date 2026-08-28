@@ -33,12 +33,73 @@ if TYPE_CHECKING:
 
 logger = logging.get_logger(__name__)
 
+DEFAULT_MASK_TOKEN = "<M>"
+
 
 def build_tokenizer(tokenizer_path: str) -> "PreTrainedTokenizer":
     """
     Builds the tokenizer.
     """
     return AutoTokenizer.from_pretrained(tokenizer_path, padding_side="right", trust_remote_code=True)
+
+
+def ensure_mask_token(tokenizer: "PreTrainedTokenizer", mask_token: str = DEFAULT_MASK_TOKEN) -> int:
+    """Ensure that a tokenizer has a usable mask token and return its ID."""
+    if tokenizer.mask_token_id is None:
+        tokenizer.add_special_tokens({"mask_token": mask_token})
+
+    if tokenizer.mask_token_id is None:
+        raise ValueError("Tokenizer mask token setup did not produce a mask_token_id.")
+
+    return tokenizer.mask_token_id
+
+
+def ensure_model_vocab_matches_tokenizer(
+    model: "PreTrainedModel", tokenizer: "PreTrainedTokenizer"
+) -> bool:
+    """Resize embeddings only when needed and validate the mask-token/model contract."""
+    mask_token_id = ensure_mask_token(tokenizer)
+    tokenizer_vocab_size = len(tokenizer)
+
+    def resize_and_validate(current_model: "PreTrainedModel") -> bool:
+        input_embeddings = current_model.get_input_embeddings()
+        if input_embeddings is None:
+            raise ValueError("Model does not expose input embeddings.")
+
+        resized = tokenizer_vocab_size > input_embeddings.num_embeddings
+        if resized:
+            current_model.resize_token_embeddings(tokenizer_vocab_size)
+
+        input_embeddings = current_model.get_input_embeddings()
+        output_embeddings = current_model.get_output_embeddings()
+        embedding_vocab_size = input_embeddings.num_embeddings
+
+        if mask_token_id >= embedding_vocab_size:
+            raise ValueError(
+                f"mask_token_id={mask_token_id} is outside input embedding rows={embedding_vocab_size}."
+            )
+        if output_embeddings is not None and mask_token_id >= output_embeddings.weight.shape[0]:
+            raise ValueError(
+                f"mask_token_id={mask_token_id} is outside output embedding rows={output_embeddings.weight.shape[0]}."
+            )
+        if current_model.config.vocab_size != embedding_vocab_size:
+            raise ValueError(
+                f"config vocab_size={current_model.config.vocab_size} does not match embedding rows={embedding_vocab_size}."
+            )
+
+        if getattr(current_model.config, "tie_word_embeddings", False) and output_embeddings is not None:
+            current_model.tie_weights()
+            if current_model.get_input_embeddings().weight is not current_model.get_output_embeddings().weight:
+                raise ValueError("Embedding resize did not preserve tied input/output weights.")
+
+        return resized
+
+    resized = resize_and_validate(model)
+    teacher_model = getattr(model, "teacher_model", None)
+    if teacher_model is not None:
+        resize_and_validate(teacher_model)
+
+    return resized
 
 
 def build_processor(processor_path: str) -> "ProcessorMixin":
