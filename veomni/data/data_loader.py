@@ -28,6 +28,7 @@ from .data_collator import (
     DataCollatorWithPadding,
     DataCollatorWithPositionIDs,
     DataCollatorWithPositionIDsMasking,
+    FastDLLMv2DataCollator,
     MakeMicroBatchCollator,
     TextSequenceShardCollator,
     UnpackDataCollator,
@@ -74,6 +75,8 @@ def build_dataloader(
     seed: int = 0,
     enable_masking: bool = False,
     mask_token_id: Optional[int] = None,
+    fast_dllm_v2: bool = False,
+    fast_dllm_v2_block_size: int = 32,
 ) -> "DistributedDataloader":
     parallel_state = get_parallel_state()
     token_micro_bsz = micro_batch_size * max_seq_len
@@ -91,7 +94,15 @@ def build_dataloader(
     )
 
     if collate_fn is None:
-        if enable_masking:
+        if fast_dllm_v2:
+            if mask_token_id is None:
+                raise ValueError("mask_token_id must be provided for Fast-dLLM v2 training")
+            collate_fn = FastDLLMv2DataCollator(
+                pad_token_id=mask_token_id,
+                sequence_length=max_seq_len,
+                block_size=fast_dllm_v2_block_size,
+            )
+        elif enable_masking:
             if mask_token_id is None:
                 raise ValueError("mask_token_id must be provided when enable_masking is True")
             collate_fn = DataCollatorWithPositionIDsMasking(mask_token_id)
@@ -146,7 +157,7 @@ def build_dataloader(
         collate_fn=collate_fn,
         pin_memory=pin_memory,
         drop_last=drop_last,
-        prefetch_factor=prefetch_factor,
+        prefetch_factor=prefetch_factor if num_workers > 0 else None,
     )
     if use_rmpad:
         dataloader = DynamicBatchSizeDataLoader(

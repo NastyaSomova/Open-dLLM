@@ -1,3 +1,4 @@
+from functools import partial
 from typing import Callable, Optional, Tuple, Union
 
 import torch
@@ -43,7 +44,7 @@ _USE_LIGER_KERNEL = is_liger_kernel_available() and torch.cuda.is_available()
 
 
 if is_torch_flex_attn_available():
-    from torch.nn.attention.flex_attention import BlockMask
+    from torch.nn.attention.flex_attention import BlockMask, create_block_mask
     from transformers.integrations.flex_attention import make_flex_block_causal_mask
 
 
@@ -57,6 +58,60 @@ logger = logging.get_logger(__name__)
 
 _CHECKPOINT_FOR_DOC = "Qwen/Qwen3-8B"
 _CONFIG_FOR_DOC = "Qwen3Config"
+
+
+def fast_dllm_v2_attention_rule(b, h, q_idx, kv_idx, block_size: int, sequence_length: int):
+    """Official Fast-dLLM v2 complementary block-diffusion attention topology."""
+    del b, h
+    query_is_clean = q_idx >= sequence_length
+    key_is_clean = kv_idx >= sequence_length
+    query_block = torch.where(
+        query_is_clean,
+        (q_idx - sequence_length) // block_size,
+        q_idx // block_size,
+    )
+    key_block = torch.where(
+        key_is_clean,
+        (kv_idx - sequence_length) // block_size,
+        kv_idx // block_size,
+    )
+    block_diagonal = (query_block == key_block) & (query_is_clean == key_is_clean)
+    offset_block_causal = (query_block > key_block) & key_is_clean & ~query_is_clean
+    clean_block_causal = (query_block >= key_block) & key_is_clean & query_is_clean
+    return block_diagonal | offset_block_causal | clean_block_causal
+
+
+def prepare_fast_dllm_v2_batch(input_ids, labels, block_size: int, mask_token_id: int):
+    """Apply the official complementary corruption and token-shift input layout."""
+    if input_ids is None or labels is None:
+        raise ValueError("Fast-dLLM v2 training requires input_ids and labels.")
+    if input_ids.ndim != 2 or input_ids.shape != labels.shape:
+        raise ValueError("Fast-dLLM v2 expects matching [batch, sequence] input_ids and labels.")
+    batch_size, sequence_length = input_ids.shape
+    if sequence_length % block_size != 0:
+        raise ValueError("Fast-dLLM v2 sequence length must be divisible by block size.")
+
+    original_input_ids = input_ids
+    original_labels = labels
+    block_tokens = original_input_ids.reshape(-1, block_size)
+    block_count = block_tokens.shape[0]
+    probability = (1.0 - 1e-3) * torch.rand(block_count, device=input_ids.device) + 1e-3
+    mask = torch.rand_like(block_tokens, dtype=torch.float32) < probability[:, None]
+
+    def build_view(view_mask):
+        noisy = torch.where(view_mask, mask_token_id, block_tokens).reshape(batch_size, sequence_length)
+        noisy = torch.where(original_labels != IGNORE_INDEX, noisy, original_input_ids)
+        view_labels = original_labels.clone()
+        view_labels[noisy != mask_token_id] = IGNORE_INDEX
+        return torch.cat((noisy, original_input_ids), dim=1), view_labels
+
+    input_a, labels_a = build_view(mask)
+    input_b, labels_b = build_view(~mask)
+    doubled_input_ids = torch.cat((input_a, input_b), dim=0)
+    doubled_labels = torch.cat((labels_a, labels_b), dim=0)
+    position_ids = torch.arange(sequence_length, device=input_ids.device).repeat(2).unsqueeze(0)
+    position_ids = position_ids.expand(doubled_input_ids.shape[0], -1)
+    return doubled_input_ids, doubled_labels, position_ids, sequence_length
 
 
 def repr_align_loss_fn(z1, z2):
@@ -819,6 +874,7 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, MDMGenerationMixin):
         self.vocab_size = config.vocab_size
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
         self.loss_function = causallm_loss_function
+        self._fast_dllm_v2_mask_cache = {}
 
         # Initialize weights and apply final processing
         self.post_init()
@@ -864,6 +920,9 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, MDMGenerationMixin):
         logits_to_keep: Union[int, torch.Tensor] = 0,
         is_causal: bool = True,
         repr_align_wt: Optional[float] = None,
+        fast_dllm_v2: bool = False,
+        fast_dllm_v2_block_size: int = 32,
+        fast_dllm_v2_mask_token_id: Optional[int] = None,
         **kwargs: Unpack[KwargsForCausalLM],
     ) -> CausalLMOutputWithPast:
         r"""
@@ -903,6 +962,48 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, MDMGenerationMixin):
         )
         
         loss_components = {}
+
+        fast_dllm_v2_active = bool(fast_dllm_v2 and self.training)
+        fast_dllm_v2_sequence_length = None
+        if fast_dllm_v2_active:
+            if not is_torch_flex_attn_available():
+                raise RuntimeError("Fast-dLLM v2 training requires torch flex_attention.")
+            if self.config._attn_implementation != "flex_attention":
+                raise ValueError("Fast-dLLM v2 training requires attn_implementation=flex_attention.")
+            if get_parallel_state().sp_enabled:
+                raise ValueError("Fast-dLLM v2 training has not been validated with sequence parallelism.")
+            if mask_ratio is not None or casual_input_ids is not None or casual_labels is not None:
+                raise ValueError("Fast-dLLM v2 cannot be combined with Vanilla/REPR-ALIGN masking inputs.")
+            if fast_dllm_v2_mask_token_id is None:
+                raise ValueError("Fast-dLLM v2 requires an explicit mask token id.")
+
+            input_ids, labels, position_ids, fast_dllm_v2_sequence_length = prepare_fast_dllm_v2_batch(
+                input_ids,
+                labels,
+                fast_dllm_v2_block_size,
+                fast_dllm_v2_mask_token_id,
+            )
+            cache_key = (
+                input_ids.shape[0],
+                fast_dllm_v2_sequence_length,
+                fast_dllm_v2_block_size,
+                input_ids.device,
+            )
+            attention_mask = self._fast_dllm_v2_mask_cache.get(cache_key)
+            if attention_mask is None:
+                attention_mask = create_block_mask(
+                    partial(
+                        fast_dllm_v2_attention_rule,
+                        block_size=fast_dllm_v2_block_size,
+                        sequence_length=fast_dllm_v2_sequence_length,
+                    ),
+                    B=input_ids.shape[0],
+                    H=self.config.num_attention_heads,
+                    Q_LEN=fast_dllm_v2_sequence_length * 2,
+                    KV_LEN=fast_dllm_v2_sequence_length * 2,
+                    device=input_ids.device,
+                )
+                self._fast_dllm_v2_mask_cache[cache_key] = attention_mask
 
         if not get_parallel_state().sp_enabled and labels is not None:
             # Shift so that tokens < n predict n
@@ -950,6 +1051,8 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, MDMGenerationMixin):
         )
 
         hidden_states = outputs[0]
+        if fast_dllm_v2_active:
+            hidden_states = hidden_states[:, :fast_dllm_v2_sequence_length, :]
         
         # Compute multi-layer representation alignment loss
         repr_align_loss = None
@@ -1031,7 +1134,7 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, MDMGenerationMixin):
                         hidden_states = hidden_states[..., :-1, :].contiguous()
                     hidden_states = hidden_states.view(-1, self.config.hidden_size)
                     loss = loss_fct(self.lm_head.weight, hidden_states, labels)
-                    loss_components["ar"] = loss.detach()
+                    loss_components["fast_dllm_v2" if fast_dllm_v2_active else "ar"] = loss.detach()
             else:
                 logits_for_loss = self.lm_head(hidden_states).float()
                 if mask_ratio is not None:
@@ -1062,7 +1165,7 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, MDMGenerationMixin):
                         labels,
                         ignore_index=IGNORE_INDEX,
                     )
-                    loss_components["ar"] = loss.detach()
+                    loss_components["fast_dllm_v2" if fast_dllm_v2_active else "ar"] = loss.detach()
 
             if get_parallel_state().sp_enabled:
                 num_valid_tokens = (labels != IGNORE_INDEX).sum()

@@ -237,6 +237,8 @@ def main():
             rmpad_with_pos_ids=args.train.rmpad_with_pos_ids,
             enable_masking=args.train.enable_masking,
             mask_token_id=tokenizer.mask_token_id,
+            fast_dllm_v2=args.train.fast_dllm_v2,
+            fast_dllm_v2_block_size=args.train.fast_dllm_v2_block_size,
             bsz_warmup_ratio=args.train.bsz_warmup_ratio,
             bsz_warmup_init_mbtoken=args.train.bsz_warmup_init_mbtoken,
             dyn_bsz_margin=args.train.dyn_bsz_margin,
@@ -427,7 +429,14 @@ def main():
                     k: v.cuda(non_blocking=True) if isinstance(v, torch.Tensor) else v for k, v in micro_batch.items()
                 }
                 with model_fwd_context:
-                    outputs = model(**micro_batch, use_cache=False, repr_align_wt=args.train.repr_align_wt)
+                    outputs = model(
+                        **micro_batch,
+                        use_cache=False,
+                        repr_align_wt=args.train.repr_align_wt,
+                        fast_dllm_v2=args.train.fast_dllm_v2,
+                        fast_dllm_v2_block_size=args.train.fast_dllm_v2_block_size,
+                        fast_dllm_v2_mask_token_id=tokenizer.mask_token_id,
+                    )
                     loss_tensor: "torch.Tensor" = outputs.loss.mean() / len(micro_batches)
                     loss_components = getattr(outputs, "loss_components", {})
                     for name, value in loss_components.items():

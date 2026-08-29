@@ -98,6 +98,50 @@ class DataCollatorWithPadding(DataCollator):
 
 
 @dataclass
+class FastDLLMv2DataCollator(DataCollator):
+    """Build fixed-length batches for Fast-dLLM v2 block-diffusion training."""
+
+    pad_token_id: int
+    sequence_length: int
+    block_size: int = 32
+
+    def __post_init__(self) -> None:
+        if self.sequence_length <= 0 or self.sequence_length % self.block_size != 0:
+            raise ValueError("Fast-dLLM v2 sequence_length must be a positive multiple of block_size.")
+
+    def _fit(self, value: "torch.Tensor", fill_value: int) -> "torch.Tensor":
+        value = value.flatten()[: self.sequence_length]
+        if value.numel() < self.sequence_length:
+            value = F.pad(value, (0, self.sequence_length - value.numel()), value=fill_value)
+        return value
+
+    def __call__(self, features: Sequence[Dict[str, "torch.Tensor"]]) -> Dict[str, "torch.Tensor"]:
+        input_ids = torch.stack(
+            [self._fit(feature["input_ids"], self.pad_token_id) for feature in features]
+        )
+        labels = torch.stack(
+            [self._fit(feature.get("labels", feature["input_ids"]), IGNORE_INDEX) for feature in features]
+        )
+        attention_mask = torch.stack(
+            [
+                self._fit(
+                    feature.get("attention_mask", torch.ones_like(feature["input_ids"])),
+                    0,
+                )
+                for feature in features
+            ]
+        )
+        labels = labels.masked_fill(attention_mask == 0, IGNORE_INDEX)
+        position_ids = torch.arange(self.sequence_length).unsqueeze(0).expand(len(features), -1).clone()
+        return {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "labels": labels,
+            "position_ids": position_ids,
+        }
+
+
+@dataclass
 class DataCollatorWithPacking(DataCollator):
     """
     Data collator with packing.

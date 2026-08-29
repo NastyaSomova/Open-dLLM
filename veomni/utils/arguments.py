@@ -71,7 +71,7 @@ class ModelArguments:
         default=False,
         metadata={"help": "Whether to encode target with decoder. Only supports stable diffusion as decoder."},
     )
-    attn_implementation: Optional[Literal["eager", "sdpa", "flash_attention_2"]] = field(
+    attn_implementation: Optional[Literal["eager", "sdpa", "flash_attention_2", "flex_attention"]] = field(
         default="flash_attention_2",
         metadata={"help": "Attention implementation to use."},
     )
@@ -277,6 +277,14 @@ class TrainingArguments:
     enable_masking: bool = field(
         default=False,
         metadata={"help": "Enable masking during training."},
+    )
+    fast_dllm_v2: bool = field(
+        default=False,
+        metadata={"help": "Enable Fast-dLLM v2 complementary block-diffusion training."},
+    )
+    fast_dllm_v2_block_size: int = field(
+        default=32,
+        metadata={"help": "Block size for Fast-dLLM v2 training."},
     )
     repr_align_wt: float = field(
         default=0.0,
