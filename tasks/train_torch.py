@@ -149,6 +149,21 @@ class Arguments:
 
 def main():
     args = parse_args(Arguments)
+    if args.train.sdar_enabled:
+        if args.train.optimizer != "dion_muon":
+            raise ValueError("The project SDAR experiment must use canonical optimizer=dion_muon.")
+        if args.train.repr_align_wt != 0:
+            raise ValueError("SDAR and REPR-ALIGN are separate experimental methods and cannot be combined.")
+        if not args.train.enable_masking:
+            raise ValueError("SDAR requires enable_masking=true to retain clean packed inputs.")
+        if args.model.attn_implementation != "flex_attention":
+            raise ValueError("SDAR block-diffusion attention requires attn_implementation=flex_attention.")
+        if args.train.rmpad:
+            raise ValueError("SDAR currently requires rmpad=false.")
+        if args.train.sdar_block_size <= 0:
+            raise ValueError("sdar_block_size must be positive.")
+        if not 0 < args.train.sdar_eps < 1:
+            raise ValueError("sdar_eps must be strictly between zero and one.")
     logger.info(f"Process rank: {args.train.global_rank}, world size: {args.train.world_size}")
     logger.info_rank0(json.dumps(asdict(args), indent=2))
     torch.cuda.set_device(f"cuda:{args.train.local_rank}")
@@ -427,7 +442,15 @@ def main():
                     k: v.cuda(non_blocking=True) if isinstance(v, torch.Tensor) else v for k, v in micro_batch.items()
                 }
                 with model_fwd_context:
-                    outputs = model(**micro_batch, use_cache=False, repr_align_wt=args.train.repr_align_wt)
+                    outputs = model(
+                        **micro_batch,
+                        use_cache=False,
+                        repr_align_wt=args.train.repr_align_wt,
+                        sdar_enabled=args.train.sdar_enabled,
+                        sdar_block_size=args.train.sdar_block_size,
+                        sdar_eps=args.train.sdar_eps,
+                        sdar_source_token_budget=args.train.micro_batch_size * args.data.max_seq_len,
+                    )
                     loss_tensor: "torch.Tensor" = outputs.loss.mean() / len(micro_batches)
                     loss_components = getattr(outputs, "loss_components", {})
                     for name, value in loss_components.items():

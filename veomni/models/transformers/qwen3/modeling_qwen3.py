@@ -37,13 +37,14 @@ from ....ops.loss import causallm_loss_function
 from ....utils import logging
 from ....utils.import_utils import is_liger_kernel_available
 from ...module_utils import GradientCheckpointingLayer
+from .sdar import build_sdar_training_batch
 
 
 _USE_LIGER_KERNEL = is_liger_kernel_available() and torch.cuda.is_available()
 
 
 if is_torch_flex_attn_available():
-    from torch.nn.attention.flex_attention import BlockMask
+    from torch.nn.attention.flex_attention import BlockMask, create_block_mask
     from transformers.integrations.flex_attention import make_flex_block_causal_mask
 
 
@@ -843,6 +844,110 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, MDMGenerationMixin):
     def get_decoder(self):
         return self.model
 
+    def _sdar_cross_entropy_sum(
+        self,
+        hidden_states: torch.Tensor,
+        targets: torch.Tensor,
+        mask_probabilities: torch.Tensor,
+        chunk_size: int = 256,
+    ) -> torch.Tensor:
+        """Return released SDAR diffusion CE: ``sum(CE / p_mask)``."""
+        hidden_states = hidden_states.contiguous()
+        targets = targets.contiguous()
+        mask_probabilities = mask_probabilities.to(device=hidden_states.device, dtype=torch.float32).contiguous()
+        if hidden_states.size(0) != targets.numel() or targets.numel() != mask_probabilities.numel():
+            raise ValueError("SDAR hidden states, targets, and mask probabilities must have equal lengths.")
+        if targets.numel() == 0:
+            raise ValueError("SDAR requires at least one masked training token.")
+
+        if _USE_LIGER_KERNEL and hidden_states.is_cuda:
+            from liger_kernel.transformers import LigerFusedLinearCrossEntropyLoss  # type: ignore
+
+            loss_fct = LigerFusedLinearCrossEntropyLoss(reduction="none", ignore_index=IGNORE_INDEX)
+            token_loss = loss_fct(self.lm_head.weight, hidden_states, targets)
+            return (token_loss.float() / mask_probabilities).sum()
+
+        total = hidden_states.new_zeros((), dtype=torch.float32)
+        for start in range(0, hidden_states.size(0), chunk_size):
+            end = min(start + chunk_size, hidden_states.size(0))
+            logits = self.lm_head(hidden_states[start:end]).float()
+            token_loss = nn.functional.cross_entropy(logits, targets[start:end], reduction="none")
+            total = total + (token_loss / mask_probabilities[start:end]).sum()
+        return total
+
+    def _forward_sdar(
+        self,
+        *,
+        clean_input_ids: torch.LongTensor,
+        clean_labels: torch.LongTensor,
+        position_ids: torch.LongTensor,
+        block_size: int,
+        eps: float,
+        source_token_budget: Optional[int],
+        output_attentions: bool,
+        output_hidden_states: bool,
+        **kwargs,
+    ) -> CausalLMOutputWithPast:
+        if not self.training:
+            raise ValueError("The SDAR path is training-only.")
+        if self.config._attn_implementation != "flex_attention":
+            raise ValueError("SDAR block-diffusion attention requires attn_implementation=flex_attention.")
+        if not is_torch_flex_attn_available():
+            raise RuntimeError("SDAR requires torch flex_attention support.")
+        if clean_input_ids is None or clean_labels is None or position_ids is None:
+            raise ValueError("SDAR requires casual_input_ids, casual_labels, and position_ids.")
+
+        sdar_batch = build_sdar_training_batch(
+            clean_input_ids,
+            clean_labels,
+            position_ids,
+            mask_token_id=self.config.mask_token_id,
+            block_size=block_size,
+            eps=eps,
+            pad_to_source_length=source_token_budget,
+        )
+        dense_mask = sdar_batch.attention_mask
+        block_mask = create_block_mask(
+            lambda b, h, q_idx, kv_idx: dense_mask[b, q_idx, kv_idx],
+            B=dense_mask.size(0),
+            H=None,
+            Q_LEN=dense_mask.size(1),
+            KV_LEN=dense_mask.size(2),
+            device=dense_mask.device,
+        )
+        outputs: BaseModelOutputWithPast = self.model(
+            input_ids=sdar_batch.input_ids,
+            attention_mask=block_mask,
+            position_ids=sdar_batch.position_ids,
+            use_cache=False,
+            output_attentions=output_attentions,
+            output_hidden_states=output_hidden_states,
+            cache_position=None,
+            is_causal=False,
+            **kwargs,
+        )
+        selected_hidden = outputs.last_hidden_state[sdar_batch.loss_selector]
+        selected_targets = sdar_batch.targets[sdar_batch.loss_selector]
+        weighted_loss_sum = self._sdar_cross_entropy_sum(
+            selected_hidden,
+            selected_targets,
+            sdar_batch.mask_probabilities,
+        )
+        loss = weighted_loss_sum / sdar_batch.eligible_token_count.clamp_min(1).float()
+        result = CausalLMOutputWithPast(
+            loss=loss,
+            logits=None,
+            past_key_values=None,
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+        )
+        result.loss_components = {
+            "sdar": loss.detach().float().item(),
+            "sdar_masked_tokens": float(selected_targets.numel()),
+            "sdar_mean_mask_probability": sdar_batch.mask_probabilities.mean().detach().float().item(),
+        }
+        return result
+
     @can_return_tuple
     @add_start_docstrings_to_model_forward(QWEN3_INPUTS_DOCSTRING)
     @replace_return_docstrings(output_type=CausalLMOutputWithPast, config_class=_CONFIG_FOR_DOC)
@@ -864,6 +969,10 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, MDMGenerationMixin):
         logits_to_keep: Union[int, torch.Tensor] = 0,
         is_causal: bool = True,
         repr_align_wt: Optional[float] = None,
+        sdar_enabled: bool = False,
+        sdar_block_size: int = 4,
+        sdar_eps: float = 1e-3,
+        sdar_source_token_budget: Optional[int] = None,
         **kwargs: Unpack[KwargsForCausalLM],
     ) -> CausalLMOutputWithPast:
         r"""
@@ -901,6 +1010,21 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, MDMGenerationMixin):
         output_hidden_states = (
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
         )
+
+        if sdar_enabled:
+            if inputs_embeds is not None:
+                raise ValueError("SDAR does not support inputs_embeds.")
+            return self._forward_sdar(
+                clean_input_ids=casual_input_ids,
+                clean_labels=casual_labels,
+                position_ids=position_ids,
+                block_size=sdar_block_size,
+                eps=sdar_eps,
+                source_token_budget=sdar_source_token_budget,
+                output_attentions=output_attentions,
+                output_hidden_states=output_hidden_states,
+                **kwargs,
+            )
         
         loss_components = {}
 

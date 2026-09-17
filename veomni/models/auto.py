@@ -87,6 +87,10 @@ def ensure_model_vocab_matches_tokenizer(
                 f"config vocab_size={current_model.config.vocab_size} does not match embedding rows={embedding_vocab_size}."
             )
 
+        # SDAR and other masking-based training methods consume the tokenizer's
+        # mask token through the model config after any vocabulary resize.
+        current_model.config.mask_token_id = mask_token_id
+
         if getattr(current_model.config, "tie_word_embeddings", False) and output_embeddings is not None:
             current_model.tie_weights()
             if current_model.get_input_embeddings().weight is not current_model.get_output_embeddings().weight:
@@ -113,7 +117,7 @@ def build_foundation_model(
     config_path: str,
     weights_path: Optional[str] = None,
     torch_dtype: Literal["float16", "bfloat16", "float32"] = "bfloat16",
-    attn_implementation: Optional[Literal["eager", "sdpa", "flash_attention_2"]] = "flash_attention_2",
+    attn_implementation: Optional[Literal["eager", "sdpa", "flash_attention_2", "flex_attention"]] = "flash_attention_2",
     moe_implementation: Optional[Literal["eager", "fused"]] = None,
     init_device: Literal["cpu", "cuda", "meta"] = "cuda",
     config_kwargs: Optional[Dict[str, Any]] = None,

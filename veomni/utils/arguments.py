@@ -71,7 +71,7 @@ class ModelArguments:
         default=False,
         metadata={"help": "Whether to encode target with decoder. Only supports stable diffusion as decoder."},
     )
-    attn_implementation: Optional[Literal["eager", "sdpa", "flash_attention_2"]] = field(
+    attn_implementation: Optional[Literal["eager", "sdpa", "flash_attention_2", "flex_attention"]] = field(
         default="flash_attention_2",
         metadata={"help": "Attention implementation to use."},
     )
@@ -281,6 +281,18 @@ class TrainingArguments:
     repr_align_wt: float = field(
         default=0.0,
         metadata={"help": "Weight for representation alignment loss (0 = disabled). Used for MDM training with teacher model."},
+    )
+    sdar_enabled: bool = field(
+        default=False,
+        metadata={"help": "Enable SDAR block-diffusion training."},
+    )
+    sdar_block_size: int = field(
+        default=4,
+        metadata={"help": "SDAR diffusion block size; the released default is 4."},
+    )
+    sdar_eps: float = field(
+        default=1e-3,
+        metadata={"help": "Lower bound for SDAR's uniformly sampled mask probability."},
     )
     dyn_bsz: bool = field(
         default=True,
