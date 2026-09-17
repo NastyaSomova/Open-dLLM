@@ -149,6 +149,19 @@ class Arguments:
 
 def main():
     args = parse_args(Arguments)
+    if args.train.idlm_enabled:
+        if args.train.optimizer != "dion_muon":
+            raise ValueError("The project I-DLM experiment must use canonical optimizer=dion_muon.")
+        if args.train.repr_align_wt != 0:
+            raise ValueError("I-DLM and REPR-ALIGN are separate experimental methods and cannot be combined.")
+        if not args.train.enable_masking:
+            raise ValueError("I-DLM requires enable_masking=true to retain clean packed inputs.")
+        if args.model.attn_implementation != "flex_attention":
+            raise ValueError("I-DLM strict block-causal attention requires attn_implementation=flex_attention.")
+        if args.train.rmpad:
+            raise ValueError("I-DLM currently requires rmpad=false.")
+        if args.train.idlm_block_size <= 0:
+            raise ValueError("idlm_block_size must be positive.")
     logger.info(f"Process rank: {args.train.global_rank}, world size: {args.train.world_size}")
     logger.info_rank0(json.dumps(asdict(args), indent=2))
     torch.cuda.set_device(f"cuda:{args.train.local_rank}")
@@ -427,7 +440,15 @@ def main():
                     k: v.cuda(non_blocking=True) if isinstance(v, torch.Tensor) else v for k, v in micro_batch.items()
                 }
                 with model_fwd_context:
-                    outputs = model(**micro_batch, use_cache=False, repr_align_wt=args.train.repr_align_wt)
+                    outputs = model(
+                        **micro_batch,
+                        use_cache=False,
+                        repr_align_wt=args.train.repr_align_wt,
+                        idlm_enabled=args.train.idlm_enabled,
+                        idlm_block_size=args.train.idlm_block_size,
+                        idlm_clean_ce_weight=args.train.idlm_clean_ce_weight,
+                        idlm_loss_auto_balance=args.train.idlm_loss_auto_balance,
+                    )
                     loss_tensor: "torch.Tensor" = outputs.loss.mean() / len(micro_batches)
                     loss_components = getattr(outputs, "loss_components", {})
                     for name, value in loss_components.items():

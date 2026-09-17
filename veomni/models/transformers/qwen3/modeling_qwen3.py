@@ -37,13 +37,14 @@ from ....ops.loss import causallm_loss_function
 from ....utils import logging
 from ....utils.import_utils import is_liger_kernel_available
 from ...module_utils import GradientCheckpointingLayer
+from .idlm import build_idlm_training_batch
 
 
 _USE_LIGER_KERNEL = is_liger_kernel_available() and torch.cuda.is_available()
 
 
 if is_torch_flex_attn_available():
-    from torch.nn.attention.flex_attention import BlockMask
+    from torch.nn.attention.flex_attention import BlockMask, create_block_mask
     from transformers.integrations.flex_attention import make_flex_block_causal_mask
 
 
@@ -843,6 +844,106 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, MDMGenerationMixin):
     def get_decoder(self):
         return self.model
 
+    def _idlm_cross_entropy(self, hidden_states: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        hidden_states = hidden_states.contiguous()
+        targets = targets.contiguous()
+        if _USE_LIGER_KERNEL and hidden_states.is_cuda:
+            from liger_kernel.transformers import LigerFusedLinearCrossEntropyLoss  # type: ignore
+
+            loss_fct = LigerFusedLinearCrossEntropyLoss(reduction="mean", ignore_index=IGNORE_INDEX)
+            return loss_fct(self.lm_head.weight, hidden_states, targets)
+
+        logits = self.lm_head(hidden_states).float()
+        return nn.functional.cross_entropy(
+            logits,
+            targets,
+            ignore_index=IGNORE_INDEX,
+        )
+
+    def _forward_idlm(
+        self,
+        *,
+        input_ids: torch.LongTensor,
+        clean_input_ids: torch.LongTensor,
+        clean_labels: torch.LongTensor,
+        position_ids: torch.LongTensor,
+        block_size: int,
+        clean_ce_weight: float,
+        loss_auto_balance: bool,
+        output_attentions: bool,
+        output_hidden_states: bool,
+        **kwargs,
+    ) -> CausalLMOutputWithPast:
+        if not self.training:
+            raise ValueError("The I-DLM path is training-only.")
+        if self.config._attn_implementation != "flex_attention":
+            raise ValueError("I-DLM strict block-causal attention requires attn_implementation=flex_attention.")
+        if not is_torch_flex_attn_available():
+            raise RuntimeError("I-DLM requires torch flex_attention support.")
+        if input_ids is None or clean_input_ids is None or clean_labels is None or position_ids is None:
+            raise ValueError("I-DLM requires input_ids, casual_input_ids, casual_labels, and position_ids.")
+
+        idlm_batch = build_idlm_training_batch(
+            clean_input_ids,
+            clean_labels,
+            position_ids,
+            mask_token_id=self.config.mask_token_id,
+            block_size=block_size,
+        )
+        dense_mask = idlm_batch.attention_mask
+        block_mask = create_block_mask(
+            lambda b, h, q_idx, kv_idx: dense_mask[b, q_idx, kv_idx],
+            B=dense_mask.size(0),
+            H=None,
+            Q_LEN=dense_mask.size(1),
+            KV_LEN=dense_mask.size(2),
+            device=dense_mask.device,
+        )
+
+        outputs: BaseModelOutputWithPast = self.model(
+            input_ids=idlm_batch.input_ids,
+            attention_mask=block_mask,
+            position_ids=idlm_batch.position_ids,
+            use_cache=False,
+            output_attentions=output_attentions,
+            output_hidden_states=output_hidden_states,
+            cache_position=None,
+            is_causal=False,
+            **kwargs,
+        )
+        hidden_states = outputs.last_hidden_state
+        noisy_loss = self._idlm_cross_entropy(
+            hidden_states[idlm_batch.noisy_selector],
+            idlm_batch.targets[idlm_batch.noisy_selector],
+        )
+        clean_loss = self._idlm_cross_entropy(
+            hidden_states[idlm_batch.clean_selector],
+            idlm_batch.targets[idlm_batch.clean_selector],
+        )
+        if loss_auto_balance:
+            clean_scale = noisy_loss.detach() / (clean_loss.detach() + 1e-8)
+        else:
+            clean_scale = torch.as_tensor(
+                clean_ce_weight,
+                device=clean_loss.device,
+                dtype=clean_loss.dtype,
+            )
+        loss = noisy_loss + clean_scale * clean_loss
+
+        result = CausalLMOutputWithPast(
+            loss=loss,
+            logits=None,
+            past_key_values=None,
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+        )
+        result.loss_components = {
+            "idlm_noisy": noisy_loss.detach().float().item(),
+            "idlm_clean": clean_loss.detach().float().item(),
+            "idlm_clean_scale": clean_scale.detach().float().item(),
+        }
+        return result
+
     @can_return_tuple
     @add_start_docstrings_to_model_forward(QWEN3_INPUTS_DOCSTRING)
     @replace_return_docstrings(output_type=CausalLMOutputWithPast, config_class=_CONFIG_FOR_DOC)
@@ -864,6 +965,10 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, MDMGenerationMixin):
         logits_to_keep: Union[int, torch.Tensor] = 0,
         is_causal: bool = True,
         repr_align_wt: Optional[float] = None,
+        idlm_enabled: bool = False,
+        idlm_block_size: int = 3,
+        idlm_clean_ce_weight: float = 0.2,
+        idlm_loss_auto_balance: bool = True,
         **kwargs: Unpack[KwargsForCausalLM],
     ) -> CausalLMOutputWithPast:
         r"""
@@ -901,6 +1006,22 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, MDMGenerationMixin):
         output_hidden_states = (
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
         )
+
+        if idlm_enabled:
+            if inputs_embeds is not None:
+                raise ValueError("I-DLM does not support inputs_embeds.")
+            return self._forward_idlm(
+                input_ids=input_ids,
+                clean_input_ids=casual_input_ids,
+                clean_labels=casual_labels,
+                position_ids=position_ids,
+                block_size=idlm_block_size,
+                clean_ce_weight=idlm_clean_ce_weight,
+                loss_auto_balance=idlm_loss_auto_balance,
+                output_attentions=output_attentions,
+                output_hidden_states=output_hidden_states,
+                **kwargs,
+            )
         
         loss_components = {}
 

@@ -71,7 +71,7 @@ class ModelArguments:
         default=False,
         metadata={"help": "Whether to encode target with decoder. Only supports stable diffusion as decoder."},
     )
-    attn_implementation: Optional[Literal["eager", "sdpa", "flash_attention_2"]] = field(
+    attn_implementation: Optional[Literal["eager", "sdpa", "flash_attention_2", "flex_attention"]] = field(
         default="flash_attention_2",
         metadata={"help": "Attention implementation to use."},
     )
@@ -281,6 +281,22 @@ class TrainingArguments:
     repr_align_wt: float = field(
         default=0.0,
         metadata={"help": "Weight for representation alignment loss (0 = disabled). Used for MDM training with teacher model."},
+    )
+    idlm_enabled: bool = field(
+        default=False,
+        metadata={"help": "Enable Introspective Diffusion Language Model training."},
+    )
+    idlm_block_size: int = field(
+        default=3,
+        metadata={"help": "I-DLM noisy block size. block_size=3 corresponds to canonical N=4 ISD."},
+    )
+    idlm_clean_ce_weight: float = field(
+        default=0.2,
+        metadata={"help": "Clean-region CE weight when I-DLM automatic loss balancing is disabled."},
+    )
+    idlm_loss_auto_balance: bool = field(
+        default=True,
+        metadata={"help": "Scale I-DLM clean CE to the detached noisy CE magnitude."},
     )
     dyn_bsz: bool = field(
         default=True,
