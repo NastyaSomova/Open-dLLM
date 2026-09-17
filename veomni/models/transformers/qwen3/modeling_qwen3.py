@@ -868,6 +868,7 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, MDMGenerationMixin):
         clean_labels: torch.LongTensor,
         position_ids: torch.LongTensor,
         block_size: int,
+        source_token_budget: Optional[int],
         clean_ce_weight: float,
         loss_auto_balance: bool,
         output_attentions: bool,
@@ -889,6 +890,7 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, MDMGenerationMixin):
             position_ids,
             mask_token_id=self.config.mask_token_id,
             block_size=block_size,
+            pad_to_source_length=source_token_budget,
         )
         dense_mask = idlm_batch.attention_mask
         block_mask = create_block_mask(
@@ -967,6 +969,7 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, MDMGenerationMixin):
         repr_align_wt: Optional[float] = None,
         idlm_enabled: bool = False,
         idlm_block_size: int = 3,
+        idlm_source_token_budget: Optional[int] = None,
         idlm_clean_ce_weight: float = 0.2,
         idlm_loss_auto_balance: bool = True,
         **kwargs: Unpack[KwargsForCausalLM],
@@ -1016,6 +1019,7 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, MDMGenerationMixin):
                 clean_labels=casual_labels,
                 position_ids=position_ids,
                 block_size=idlm_block_size,
+                source_token_budget=idlm_source_token_budget,
                 clean_ce_weight=idlm_clean_ce_weight,
                 loss_auto_balance=idlm_loss_auto_balance,
                 output_attentions=output_attentions,

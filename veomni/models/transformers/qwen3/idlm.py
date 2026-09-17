@@ -6,7 +6,7 @@ while leaving the project model, data, optimizer, and schedule unchanged.
 """
 
 from dataclasses import dataclass
-from typing import List
+from typing import List, Optional
 
 import torch
 
@@ -107,6 +107,7 @@ def build_idlm_training_batch(
     *,
     mask_token_id: int,
     block_size: int,
+    pad_to_source_length: Optional[int] = None,
 ) -> IDLMTrainingBatch:
     """Construct packed ``[fully-masked | clean]`` I-DLM examples.
 
@@ -169,12 +170,55 @@ def build_idlm_training_batch(
             )
             offset += length
 
-        batch_inputs.append(torch.cat(input_parts))
-        batch_positions.append(torch.cat(position_parts))
-        batch_targets.append(torch.cat(target_parts))
-        batch_noisy_selectors.append(torch.cat(noisy_selector_parts))
-        batch_clean_selectors.append(torch.cat(clean_selector_parts))
-        batch_attention_masks.append(torch.block_diag(*attention_parts))
+        row_inputs = torch.cat(input_parts)
+        row_positions = torch.cat(position_parts)
+        row_targets = torch.cat(target_parts)
+        row_noisy_selector = torch.cat(noisy_selector_parts)
+        row_clean_selector = torch.cat(clean_selector_parts)
+        row_attention_mask = torch.block_diag(*attention_parts)
+
+        if pad_to_source_length is not None:
+            target_length = 2 * pad_to_source_length
+            padding_length = target_length - row_inputs.numel()
+            if padding_length < 0:
+                raise ValueError(
+                    f"I-DLM packed length {row_inputs.numel()} exceeds fixed target {target_length}."
+                )
+            if padding_length:
+                row_inputs = torch.cat(
+                    (row_inputs, torch.zeros(padding_length, dtype=row_inputs.dtype, device=row_inputs.device))
+                )
+                row_positions = torch.cat(
+                    (
+                        row_positions,
+                        torch.zeros(padding_length, dtype=row_positions.dtype, device=row_positions.device),
+                    )
+                )
+                row_targets = torch.cat(
+                    (
+                        row_targets,
+                        torch.full(
+                            (padding_length,),
+                            IGNORE_INDEX,
+                            dtype=row_targets.dtype,
+                            device=row_targets.device,
+                        ),
+                    )
+                )
+                false_padding = torch.zeros(padding_length, dtype=torch.bool, device=row_inputs.device)
+                row_noisy_selector = torch.cat((row_noisy_selector, false_padding))
+                row_clean_selector = torch.cat((row_clean_selector, false_padding))
+                row_attention_mask = torch.block_diag(
+                    row_attention_mask,
+                    torch.eye(padding_length, dtype=torch.bool, device=row_inputs.device),
+                )
+
+        batch_inputs.append(row_inputs)
+        batch_positions.append(row_positions)
+        batch_targets.append(row_targets)
+        batch_noisy_selectors.append(row_noisy_selector)
+        batch_clean_selectors.append(row_clean_selector)
+        batch_attention_masks.append(row_attention_mask)
 
     return IDLMTrainingBatch(
         input_ids=torch.stack(batch_inputs),

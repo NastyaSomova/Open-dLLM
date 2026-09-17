@@ -446,6 +446,7 @@ def main():
                         repr_align_wt=args.train.repr_align_wt,
                         idlm_enabled=args.train.idlm_enabled,
                         idlm_block_size=args.train.idlm_block_size,
+                        idlm_source_token_budget=args.train.micro_batch_size * args.data.max_seq_len,
                         idlm_clean_ce_weight=args.train.idlm_clean_ce_weight,
                         idlm_loss_auto_balance=args.train.idlm_loss_auto_balance,
                     )
